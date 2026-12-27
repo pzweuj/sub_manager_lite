@@ -62,11 +62,18 @@ X-API-Token: <Token>
 | PUT | `/subscriptions/{id}/restore` | Restore canceled subscription |
 | DELETE | `/subscriptions/{id}` | Delete subscription record |
 | GET | `/subscriptions/` | List subscriptions (filter by name, status) |
-| GET | `/subscriptions/stats` | Expense statistics (excludes expired subscriptions) |
+| GET | `/subscriptions/stats` | Projected monthly or yearly cost (excludes expired subscriptions) |
 | GET | `/subscriptions/upcoming` | Billing alerts (with days param) |
-| GET | `/subscriptions/expired` | Expired subscriptions list (will be auto-canceled) |
+| GET | `/subscriptions/expired` | Expired active subscriptions |
 
 ## Endpoint Parameters
+
+### Payment history and backups
+
+- For actual spending use `GET /payments/stats?period=monthly` or `period=yearly`, or supply an inclusive `from` and `to` pair instead of period. State that only confirmed entries count and FX uses current reference rates. When history is empty, report no confirmed entries. Use `/subscriptions/stats` for projections.
+- Check `GET /payments?subscription_id=1&confirmed=false` before recording a payment. Auto-renewals create pending entries only, up to 365 days back. Confirm only with evidence of payment using `PUT /payments/{id}` and `{"confirmed":true}`. Correct amount, currency or paid_on if needed.
+- For missing entries use `POST /subscriptions/{id}/payments` with amount, currency and paid_on. Only one charge per subscription and date is allowed. This leaves the due date unchanged. Delete an erroneous entry with `DELETE /payments/{id}`. Deleting a subscription leaves its history intact.
+- Lists accept limit (1–500) and offset. Export private JSON via `GET /subscriptions/export`. Restore with `POST /subscriptions/import` using the same JSON (32 MiB maximum). Conflicting IDs roll back the batch.
 
 ### GET /subscriptions/stats
 - `period`: `monthly` or `yearly`, default monthly
@@ -80,8 +87,8 @@ X-API-Token: <Token>
 ### GET /subscriptions/expired
 - No parameters
 - Returns subscriptions with Active status but due date earlier than today
-- These have auto-renewal disabled and will be auto-canceled at the next self-check
-- Sorted by due date descending (most expired first)
+- At the next self-check, subscriptions with auto-renewal renew and the others are canceled
+- Sorted by due date descending (most recently expired first)
 
 ## Request Examples
 
@@ -144,13 +151,14 @@ Stats response:
 }
 ```
 
-**Note**: When `rates_available=false`, exchange rates couldn't be fetched. `total_cost` only counts base-currency subscriptions; refer to `breakdown_by_currency` for full picture.
+**Note**: When `rates_available=false`, exchange rates couldn't be fetched. `total_cost` only counts convertible subscriptions; refer to `breakdown_by_currency` for full picture.
 ```
 
 ## Billing Cycle
 
 | billing_cycle | billing_interval | Monthly Calculation | Yearly Calculation |
 |----------------|------------------|---------------------|---------------------|
+| Daily | 1 | Price × 365 ÷ 12 | Price × 365 |
 | Monthly | 1 | Price | Price × 12 |
 | Monthly | 3 | Price ÷ 3 | Price × 12 ÷ 3 |
 | Yearly | 1 | Price ÷ 12 | Price |
@@ -166,7 +174,7 @@ Stats response:
 | name | string | ✓ | Subscription name |
 | price | float | ✓ | Price (positive number) |
 | currency | string | default CNY | Currency code |
-| billing_cycle | enum | default Monthly | Monthly/Yearly/Weekly |
+| billing_cycle | enum | default Monthly | Daily/Weekly/Monthly/Yearly |
 | billing_interval | int | default 1 | Billing interval count, e.g., 3 means every 3 months |
 | ending_date | date | ✓ | Due date YYYY-MM-DD |
 | category | string | default Other | Category label |
@@ -181,6 +189,7 @@ On startup and periodically (default every 60 minutes, configurable via `SELF_CH
 
 When `auto_renew=true`, the subscription renews on expiry, accumulating billing cycles from the due date until the new due date falls in the future:
 
+- Daily + interval N → +N days each step
 - Monthly + interval N → +N months each step
 - Yearly + interval N → +N years each step
 - Weekly + interval N → +N weeks each step
@@ -191,7 +200,7 @@ Even if the service was down for days, all missed cycles are caught up at once.
 
 When `auto_renew=false`, an active subscription is automatically set to `Canceled` once expired (due date earlier than today).
 
-Uses `relativedelta` for precise date calculation, handling leap years and varying month lengths.
+
 
 ## Migrate from Wallos
 
@@ -238,14 +247,10 @@ Wallos uses `cycle` + `frequency` combination:
 | "Yearly" | 1 | Yearly | 1 |
 | "Yearly" | 4 | Yearly | 4 |
 | "Weekly" | 1 | Weekly | 1 |
-| "Daily" | 30 | Monthly | 30 (by days) |
-| Number (days) | 1 | Monthly/Yearly | 1 |
+| "Daily" | 30 | Daily | 30 |
+| Number of days N | 1 | Daily | N |
 
-**Simplified rules**:
-- If cycle is string (Monthly/Yearly/Weekly), frequency becomes billing_interval directly
-- If cycle is number (days):
-  - 1-30 → Monthly, billing_interval=1
-  - ≥365 → Yearly, billing_interval=1
+Keep the original interval for Daily, Weekly, Monthly and Yearly. For a fixed number of days use Daily and the exact day count.
 
 ### Migration Request Example
 
@@ -317,8 +322,8 @@ Total: $45.99
 | "Renewed, update due date" | PUT /subscriptions/{id} update ending_date |
 | "Change to every 3 months, price $200" | PUT /subscriptions/{id} update both billing_interval=3, price=200 |
 | "Change to yearly billing" | PUT /subscriptions/{id} update billing_cycle=Yearly, billing_interval=1 |
-| "How much this month" | GET /subscriptions/stats |
-| "How much this year" | GET /subscriptions/stats?period=yearly |
+| "How much this month" | GET /payments/stats |
+| "How much this year" | GET /payments/stats?period=yearly |
 | "What's due next month" | GET /subscriptions/upcoming?days=30 |
 | "What subscriptions expired" | GET /subscriptions/expired |
 | "Cancel subscription" | PUT /subscriptions/{id}/cancel |
@@ -329,7 +334,7 @@ Total: $45.99
 
 ## Handling Expired Subscriptions
 
-`GET /subscriptions/expired` returns subscriptions that are expired but still Active. These have auto-renewal disabled and will be auto-canceled at the next self-check. If the user wants to keep one, act before the next self-check:
+`GET /subscriptions/expired` returns subscriptions that are expired but still Active. At the next self-check, subscriptions with auto-renewal renew and the others are canceled. If the user wants to keep one, act before the next self-check:
 
 | User Intent | Agent Action |
 |-------------|--------------|

@@ -19,8 +19,8 @@ fn parse_interval(raw: &str) -> Result<u64, String> {
     let interval = raw
         .parse::<u64>()
         .map_err(|_| "SELF_CHECK_INTERVAL_MINUTES 必须是大于 0 的整数".to_string())?;
-    if interval == 0 {
-        return Err("SELF_CHECK_INTERVAL_MINUTES 必须是大于 0 的整数".to_string());
+    if !(1..=525600).contains(&interval) {
+        return Err("SELF_CHECK_INTERVAL_MINUTES 必须在 1 到 525600 之间".to_string());
     }
     Ok(interval)
 }
@@ -42,7 +42,15 @@ async fn main() {
     }
 
     let db_url = env_or("DATABASE_URL", "sqlite:///./sub_manager.db");
-    let base_currency = env_or("BASE_CURRENCY", "CNY");
+    let base_currency = env_or("BASE_CURRENCY", "CNY").trim().to_ascii_uppercase();
+    if !sub_manager_lite::models::valid_currency(&base_currency) {
+        eprintln!("BASE_CURRENCY 必须是三位字母币种代码");
+        std::process::exit(1);
+    }
+    let limiter = RateLimiter::with_proxies(&env_or("TRUSTED_PROXIES", "")).unwrap_or_else(|e| {
+        eprintln!("启动失败: {e}");
+        std::process::exit(1);
+    });
     let interval_min = match parse_interval(&env_or("SELF_CHECK_INTERVAL_MINUTES", "60")) {
         Ok(value) => value,
         Err(e) => {
@@ -70,9 +78,9 @@ async fn main() {
 
     let state = AppState {
         db: db.clone(),
-        api_token: api_token.clone(),
-        base_currency: base_currency.clone(),
-        limiter: Arc::new(RateLimiter::default()),
+        api_token,
+        base_currency,
+        limiter: Arc::new(limiter),
         http,
     };
 
@@ -93,14 +101,13 @@ async fn main() {
 
     // ── 定期自检后台任务 ──
     {
-        let db_bg = db.clone();
+        let background = state.clone();
         tokio::spawn(async move {
             // 首次等待一个完整周期
             tokio::time::sleep(Duration::from_secs(interval_min * 60)).await;
             loop {
                 {
-                    let mut conn = db_bg.lock().unwrap();
-                    match cron::process_due_subscriptions(&mut conn) {
+                    match background.run_db(cron::process_due_subscriptions).await {
                         Ok((c, r)) => {
                             if c > 0 || r > 0 {
                                 tracing::info!("定期自检：取消 {c} 个，续期 {r} 个");

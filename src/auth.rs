@@ -4,6 +4,7 @@ pub const MIN_TOKEN_LENGTH: usize = 16;
 
 const PLACEHOLDER_TOKENS: &[&str] = &[
     "your-secret-token-here",
+    "your-strong-token",
     "your-token-here",
     "changeme",
     "change-me",
@@ -15,6 +16,9 @@ const PLACEHOLDER_TOKENS: &[&str] = &[
 pub fn validate_token(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("API_TOKEN 环境变量未配置，请设置一个强随机 Token 后重启".to_string());
+    }
+    if !token.is_ascii() || token.trim() != token || token.bytes().any(|b| b.is_ascii_control()) {
+        return Err("API_TOKEN 需使用可打印 ASCII，首尾不能有空格".to_owned());
     }
     if token.chars().count() < MIN_TOKEN_LENGTH {
         return Err(format!("API_TOKEN 长度必须至少 {MIN_TOKEN_LENGTH} 位"));

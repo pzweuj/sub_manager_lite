@@ -1,10 +1,12 @@
 pub mod auth;
+pub mod backup;
 pub mod cron;
 pub mod db;
 pub mod error;
 pub mod handlers;
 pub mod models;
 pub mod openapi;
+pub mod payments;
 pub mod ratelimit;
 pub mod state;
 pub mod stats;
@@ -42,6 +44,18 @@ pub fn build_app(state: AppState) -> Router {
             "/subscriptions/{id}/restore",
             put(handlers::restore_subscription),
         )
+        .route("/subscriptions/export", get(backup::export))
+        .route(
+            "/subscriptions/import",
+            post(backup::import).layer(axum::extract::DefaultBodyLimit::max(backup::MAX_BYTES)),
+        )
+        .route("/subscriptions/{id}/payments", post(payments::create))
+        .route("/payments", get(payments::history))
+        .route(
+            "/payments/{id}",
+            put(payments::update).delete(payments::delete),
+        )
+        .route("/payments/stats", get(payments::spending))
         .route("/subscriptions/stats", get(handlers::get_stats))
         .route("/subscriptions/upcoming", get(handlers::get_upcoming_bills))
         .route(

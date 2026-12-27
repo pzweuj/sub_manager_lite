@@ -13,3 +13,10 @@
 *.log
 .DS_Store
 Thumbs.db
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+sub-manager*.json

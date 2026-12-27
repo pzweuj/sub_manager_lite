@@ -2,3 +2,12 @@
 .github
 data
 target
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+sub-manager*.json

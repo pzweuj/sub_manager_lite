@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use axum::extract::{
     rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -22,13 +21,6 @@ use crate::stats;
 
 // ──────────────────────── helpers ────────────────────────
 
-fn client_ip(req: &Request) -> String {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 fn get_token(headers: &HeaderMap) -> Option<&str> {
     headers.get("X-API-Token").and_then(|v| v.to_str().ok())
 }
@@ -41,13 +33,18 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let ip = client_ip(&req);
-    if !state.limiter.allow(&ip) {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let ip = state.limiter.client_ip(peer, req.headers());
+    if !state.limiter.allow(ip) {
         return error::err(StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试");
     }
     let resp = next.run(req).await;
     if resp.status() == StatusCode::UNAUTHORIZED {
-        state.limiter.record_failure(&ip);
+        state.limiter.record_failure(ip);
     }
     resp
 }
@@ -77,6 +74,9 @@ pub struct ListParams {
     pub name: Option<String>,
     /// 订阅状态过滤：Active 或 Canceled。
     pub status: Option<String>,
+    /// 单页条数，1 至 500，省略时返回全部。
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -110,9 +110,20 @@ pub async fn root() -> Json<serde_json::Value> {
     Json(json!({
         "service": "Sub Manager Lite",
         "status": "running",
-        "version": "1.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "docs": "/docs"
     }))
+}
+
+fn row_response(
+    conn: &rusqlite::Connection,
+    id: i64,
+    status: StatusCode,
+) -> rusqlite::Result<Response> {
+    Ok(match db::get(conn, id)? {
+        Some(row) => (status, Json(db::to_out(&row))).into_response(),
+        None => error::not_found(id),
+    })
 }
 
 fn sub_to_out(r: &SubRow) -> SubscriptionOut {
@@ -121,46 +132,102 @@ fn sub_to_out(r: &SubRow) -> SubscriptionOut {
 
 // ──────────────────────── 验证逻辑 ────────────────────────
 
-fn validate_create(c: &SubscriptionCreate) -> Result<(), &'static str> {
-    if c.price <= 0.0 {
-        return Err("price 必须为正数");
-    }
-    if c.billing_interval < 1 {
+fn normalize_date(raw: &mut String) -> Result<NaiveDate, &'static str> {
+    let date = parse_ending_date(raw).ok_or("ending_date 格式应为 YYYY-MM-DD")?;
+    *raw = date.to_string();
+    Ok(date)
+}
+
+fn validate_schedule(
+    date: Option<NaiveDate>,
+    cycle: BillingCycle,
+    interval: i64,
+    auto_renew: bool,
+) -> Result<(), &'static str> {
+    if interval < 1 {
         return Err("billing_interval 必须 >= 1");
     }
-    NaiveDate::parse_from_str(&c.ending_date, "%Y-%m-%d")
-        .map_err(|_| "ending_date 格式应为 YYYY-MM-DD")?;
-    Ok(())
-}
-
-fn validate_update(u: &SubscriptionUpdate) -> Result<(), &'static str> {
-    if let Some(p) = u.price {
-        if p <= 0.0 {
-            return Err("price 必须为正数");
-        }
-    }
-    if let Some(i) = u.billing_interval {
-        if i < 1 {
-            return Err("billing_interval 必须 >= 1");
-        }
-    }
-    if let Some(ref d) = u.ending_date {
-        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| "ending_date 格式应为 YYYY-MM-DD")?;
+    // 不续期的订阅允许使用 9999-12-31 等截止日，只限制周期不超过四位年份的跨度。
+    let start = if auto_renew {
+        date
+    } else {
+        NaiveDate::from_ymd_opt(0, 1, 1)
+    };
+    if start
+        .and_then(|d| crate::cron::try_next_due(d, cycle, interval))
+        .is_none()
+    {
+        return Err("billing_interval 过大或续期日期超出范围");
     }
     Ok(())
 }
 
-fn invalid_json(rejection: JsonRejection) -> Response {
+pub(crate) fn normalize_currency(code: &mut String) -> Result<(), &'static str> {
+    *code = code.trim().to_ascii_uppercase();
+    if !valid_currency(code) {
+        return Err("币种必须是三位字母代码");
+    }
+    Ok(())
+}
+
+fn validate_values(
+    name: Option<&mut String>,
+    category: Option<&mut String>,
+    currency: Option<&mut String>,
+    price: Option<f64>,
+) -> Result<(), &'static str> {
+    if name.is_some_and(|s| !normalize_text(s, 200)) {
+        return Err("名称应为 1 到 200 个字符");
+    }
+    if category.is_some_and(|s| !normalize_text(s, 100)) {
+        return Err("分类应为 1 到 100 个字符");
+    }
+    if let Some(code) = currency {
+        normalize_currency(code)?;
+    }
+    if price.is_some_and(|p| micros(p).is_none()) {
+        return Err("金额必须大于 0，不超过 10 亿，最多 6 位小数");
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_create(body: &mut SubscriptionCreate) -> Result<(), &'static str> {
+    validate_values(
+        Some(&mut body.name),
+        Some(&mut body.category),
+        Some(&mut body.currency),
+        Some(body.price),
+    )?;
+    let date = normalize_date(&mut body.ending_date)?;
+    if body.status == SubscriptionStatus::Canceled {
+        body.auto_renew = false;
+    }
+    validate_schedule(
+        Some(date),
+        body.billing_cycle,
+        body.billing_interval,
+        body.auto_renew,
+    )
+}
+
+pub(crate) fn page(limit: Option<i64>, offset: Option<i64>) -> Option<(i64, i64)> {
+    if limit.is_some_and(|n| !(1..=500).contains(&n)) || offset.is_some_and(|n| n < 0) {
+        return None;
+    }
+    Some((limit.unwrap_or(-1), offset.unwrap_or(0)))
+}
+
+pub(crate) fn invalid_json(rejection: JsonRejection) -> Response {
     tracing::debug!(error = %rejection, "请求 JSON 校验失败");
     error::validation_error("请求数据无效")
 }
 
-fn invalid_query(rejection: QueryRejection) -> Response {
+pub(crate) fn invalid_query(rejection: QueryRejection) -> Response {
     tracing::debug!(error = %rejection, "查询参数解析失败");
     error::validation_error("查询参数无效")
 }
 
-fn invalid_path(rejection: PathRejection) -> Response {
+pub(crate) fn invalid_path(rejection: PathRejection) -> Response {
     tracing::debug!(error = %rejection, "路径参数解析失败");
     error::validation_error("路径参数无效")
 }
@@ -181,22 +248,19 @@ pub async fn create_subscription(
     State(state): State<AppState>,
     body: Result<Json<SubscriptionCreate>, JsonRejection>,
 ) -> Response {
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(body) => body,
         Err(rejection) => return invalid_json(rejection),
     };
-    if let Err(detail) = validate_create(&body) {
+    if let Err(detail) = prepare_create(&mut body) {
         return error::validation_error(detail);
     }
-    let db = state.db.lock().unwrap();
-    match db::insert(&db, &body) {
-        Ok(id) => match db::get(&db, id) {
-            Ok(Some(r)) => (StatusCode::CREATED, Json(sub_to_out(&r))).into_response(),
-            Ok(None) => error::internal_error(),
-            Err(e) => error::internal_error_with_log("创建后读取失败", e),
-        },
-        Err(e) => error::internal_error_with_log("创建订阅失败", e),
-    }
+    state
+        .respond(move |db| {
+            let id = db::insert(db, &body)?;
+            row_response(db, id, StatusCode::CREATED)
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -220,27 +284,51 @@ pub async fn update_subscription(
         Ok(id) => id,
         Err(rejection) => return invalid_path(rejection),
     };
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(body) => body,
         Err(rejection) => return invalid_json(rejection),
     };
-    if let Err(detail) = validate_update(&body) {
+    if let Err(detail) = validate_values(
+        body.name.as_mut(),
+        body.category.as_mut(),
+        body.currency.as_mut(),
+        body.price,
+    ) {
         return error::validation_error(detail);
     }
-    let db = state.db.lock().unwrap();
-    match db::get(&db, id) {
-        Ok(None) => error::not_found(id),
-        Err(e) => error::internal_error_with_log("更新前读取失败", e),
-        Ok(Some(_)) => match db::update(&db, id, &body) {
-            Ok(true) => match db::get(&db, id) {
-                Ok(Some(r)) => Json(sub_to_out(&r)).into_response(),
-                Ok(None) => error::internal_error(),
-                Err(e) => error::internal_error_with_log("更新后读取失败", e),
-            },
-            Ok(false) => error::not_found(id),
-            Err(e) => error::internal_error_with_log("更新订阅失败", e),
-        },
+    if body.billing_interval.is_some_and(|i| i < 1) {
+        return error::validation_error("billing_interval 必须 >= 1");
     }
+    let date = match body.ending_date.as_mut().map(normalize_date).transpose() {
+        Ok(date) => date,
+        Err(detail) => return error::validation_error(detail),
+    };
+    state
+        .respond(move |db| {
+            let Some(current) = db::get(db, id)? else {
+                return Ok(error::not_found(id));
+            };
+            if body.ending_date.is_some()
+                || body.billing_cycle.is_some()
+                || body.billing_interval.is_some()
+                || body.auto_renew == Some(true)
+            {
+                if let Err(detail) = validate_schedule(
+                    date.or_else(|| parse_ending_date(&current.ending_date)),
+                    body.billing_cycle.unwrap_or(current.billing_cycle),
+                    body.billing_interval.unwrap_or(current.billing_interval),
+                    body.status.unwrap_or(current.status) == SubscriptionStatus::Active
+                        && body.auto_renew.unwrap_or(current.auto_renew),
+                ) {
+                    return Ok(error::validation_error(detail));
+                }
+            }
+            if !db::update(db, id, &body)? {
+                return Ok(error::not_found(id));
+            }
+            row_response(db, id, StatusCode::OK)
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -262,24 +350,18 @@ pub async fn cancel_subscription(
         Ok(id) => id,
         Err(rejection) => return invalid_path(rejection),
     };
-    let db = state.db.lock().unwrap();
-    match db::get(&db, id) {
-        Ok(None) => error::not_found(id),
-        Err(e) => error::internal_error_with_log("取消前读取失败", e),
-        Ok(Some(r)) => {
-            if r.status == SubscriptionStatus::Canceled {
-                return error::bad_request("该订阅已处于取消状态");
+    state
+        .respond(move |db| {
+            let Some(row) = db::get(db, id)? else {
+                return Ok(error::not_found(id));
+            };
+            if row.status == SubscriptionStatus::Canceled {
+                return Ok(error::bad_request("该订阅已处于取消状态"));
             }
-            if let Err(e) = db::set_status(&db, id, SubscriptionStatus::Canceled, true) {
-                return error::internal_error_with_log("取消订阅失败", e);
-            }
-            match db::get(&db, id) {
-                Ok(Some(r)) => Json(sub_to_out(&r)).into_response(),
-                Ok(None) => error::internal_error(),
-                Err(e) => error::internal_error_with_log("取消后读取失败", e),
-            }
-        }
-    }
+            db::set_status(db, id, SubscriptionStatus::Canceled, true)?;
+            row_response(db, id, StatusCode::OK)
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -301,24 +383,18 @@ pub async fn restore_subscription(
         Ok(id) => id,
         Err(rejection) => return invalid_path(rejection),
     };
-    let db = state.db.lock().unwrap();
-    match db::get(&db, id) {
-        Ok(None) => error::not_found(id),
-        Err(e) => error::internal_error_with_log("恢复前读取失败", e),
-        Ok(Some(r)) => {
-            if r.status == SubscriptionStatus::Active {
-                return error::bad_request("该订阅已处于活跃状态");
+    state
+        .respond(move |db| {
+            let Some(row) = db::get(db, id)? else {
+                return Ok(error::not_found(id));
+            };
+            if row.status == SubscriptionStatus::Active {
+                return Ok(error::bad_request("该订阅已处于活跃状态"));
             }
-            if let Err(e) = db::set_status(&db, id, SubscriptionStatus::Active, false) {
-                return error::internal_error_with_log("恢复订阅失败", e);
-            }
-            match db::get(&db, id) {
-                Ok(Some(r)) => Json(sub_to_out(&r)).into_response(),
-                Ok(None) => error::internal_error(),
-                Err(e) => error::internal_error_with_log("恢复后读取失败", e),
-            }
-        }
-    }
+            db::set_status(db, id, SubscriptionStatus::Active, true)?;
+            row_response(db, id, StatusCode::OK)
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -339,16 +415,15 @@ pub async fn delete_subscription(
         Ok(id) => id,
         Err(rejection) => return invalid_path(rejection),
     };
-    let db = state.db.lock().unwrap();
-    match db::get(&db, id) {
-        Ok(None) => error::not_found(id),
-        Err(e) => error::internal_error_with_log("删除前读取失败", e),
-        Ok(Some(_)) => match db::delete(&db, id) {
-            Ok(true) => StatusCode::NO_CONTENT.into_response(),
-            Ok(false) => error::not_found(id),
-            Err(e) => error::internal_error_with_log("删除订阅失败", e),
-        },
-    }
+    state
+        .respond(move |db| {
+            Ok(if db::delete(db, id)? {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                error::not_found(id)
+            })
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -372,14 +447,15 @@ pub async fn list_subscriptions(
         Some(_) => return error::validation_error("status 参数只能是 Active 或 Canceled"),
         None => None,
     };
-    let db = state.db.lock().unwrap();
-    match db::list(&db, params.name.as_deref(), status_filter) {
-        Ok(rows) => {
-            let out: Vec<_> = rows.iter().map(sub_to_out).collect();
-            Json(out).into_response()
-        }
-        Err(e) => error::internal_error_with_log("查询订阅列表失败", e),
-    }
+    let Some((limit, offset)) = page(params.limit, params.offset) else {
+        return error::validation_error("limit 应为 1 到 500，offset 不得为负数");
+    };
+    state
+        .respond(move |db| {
+            let rows = db::list_page(db, params.name.as_deref(), status_filter, limit, offset)?;
+            Ok(Json(rows.iter().map(sub_to_out).collect::<Vec<_>>()).into_response())
+        })
+        .await
 }
 
 // ──────────────────────── stats ────────────────────────
@@ -403,88 +479,40 @@ pub async fn get_stats(
     if !matches!(period, "monthly" | "yearly") {
         return error::validation_error("period 参数只能是 monthly 或 yearly");
     }
-    // Match Python's ``base_currency or DEFAULT_BASE_CURRENCY`` behavior:
-    // an explicitly empty query value still uses the configured default.
-    let base = params
+    let mut base = params
         .base_currency
-        .as_deref()
-        .filter(|currency| !currency.is_empty())
-        .unwrap_or(&state.base_currency);
-
-    let today = crate::cron::today();
-    let today_str = today.format("%Y-%m-%d").to_string();
-
-    // 只读取一次，确保汇率请求期间的统计使用同一份订阅快照。
-    let rows = {
-        let db = state.db.lock().unwrap();
-        match db::active_unexpired(&db, &today_str) {
-            Ok(r) => r,
-            Err(e) => return error::internal_error_with_log("统计前读取失败", e),
-        }
-    };
-    let active_count = rows.len();
-    let mut breakdown_by_currency: BTreeMap<String, f64> = BTreeMap::new();
-    for r in &rows {
-        let cost = stats::period_cost(period, r.billing_cycle, r.billing_interval, r.price);
-        let currency = if r.currency.is_empty() {
-            "CNY"
-        } else {
-            r.currency.as_str()
-        };
-        *breakdown_by_currency
-            .entry(currency.to_string())
-            .or_insert(0.0) += cost;
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.base_currency.clone());
+    if let Err(e) = normalize_currency(&mut base) {
+        return error::validation_error(e);
     }
-    let currencies: Vec<String> = breakdown_by_currency.keys().cloned().collect();
-
-    let rates = stats::fetch_all_rates_to_base(&state.http, &currencies, base).await;
-    let rates_available = rates.values().all(|v| v.is_some());
-
-    let mut total_cost = 0.0_f64;
-    let mut rates_used: BTreeMap<String, f64> = BTreeMap::new();
-    let mut breakdown_by_category: BTreeMap<String, f64> = BTreeMap::new();
-    for r in &rows {
-        let cost = stats::period_cost(period, r.billing_cycle, r.billing_interval, r.price);
-        let currency = if r.currency.is_empty() {
-            "CNY"
-        } else {
-            r.currency.as_str()
-        };
-        if let Some(Some(rate)) = rates.get(currency) {
-            let converted = cost * rate;
-            total_cost += converted;
-            rates_used.insert(currency.to_string(), *rate);
-            let category = if r.category.is_empty() {
-                "其他"
-            } else {
-                r.category.as_str()
-            };
-            *breakdown_by_category
-                .entry(category.to_string())
-                .or_insert(0.0) += converted;
-        }
-    }
-
-    let rates_used_out = if rates_used.is_empty() {
-        None
-    } else {
-        Some(rates_used)
+    let today = crate::cron::today().to_string();
+    let rows = match state
+        .run_db(move |db| db::active_unexpired(db, &today))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return error::internal_error_with_log("统计前读取失败", e),
     };
-
-    let total_cost = (total_cost * 100.0).round() / 100.0;
-
-    let resp = stats::StatsResponse {
-        total_cost,
-        base_currency: base.to_string(),
-        active_count,
-        period: period.to_string(),
-        breakdown_by_category,
-        breakdown_by_currency,
-        rates_used: rates_used_out,
-        rates_available,
+    let costs = rows
+        .iter()
+        .map(|r| stats::Cost::projected(r, period))
+        .collect::<Option<Vec<_>>>();
+    let Some(costs) = costs else {
+        return error::validation_error("历史订阅金额超出有效范围，请先修正");
     };
-
-    Json(resp).into_response()
+    let totals = stats::summarize(&state.http, costs, &base).await;
+    Json(stats::StatsResponse {
+        total_cost: totals.total_cost,
+        base_currency: base,
+        active_count: rows.len(),
+        period: period.to_owned(),
+        breakdown_by_category: totals.breakdown_by_category,
+        breakdown_by_currency: totals.breakdown_by_currency,
+        rates_used: totals.rates_used,
+        rates_available: totals.rates_available,
+    })
+    .into_response()
 }
 
 // ──────────────────────── upcoming / expired ────────────────────────
@@ -511,18 +539,12 @@ pub async fn get_upcoming_bills(
     let today = crate::cron::today();
     let end = today + Duration::days(days as i64);
 
-    let db = state.db.lock().unwrap();
-    match db::upcoming(
-        &db,
-        &today.format("%Y-%m-%d").to_string(),
-        &end.format("%Y-%m-%d").to_string(),
-    ) {
-        Ok(rows) => {
-            let out: Vec<_> = rows.iter().map(sub_to_out).collect();
-            Json(out).into_response()
-        }
-        Err(e) => error::internal_error_with_log("查询即将扣费订阅失败", e),
-    }
+    state
+        .respond(move |db| {
+            let rows = db::upcoming(db, &today.to_string(), &end.to_string())?;
+            Ok(Json(rows.iter().map(sub_to_out).collect::<Vec<_>>()).into_response())
+        })
+        .await
 }
 
 #[utoipa::path(
@@ -533,12 +555,10 @@ pub async fn get_upcoming_bills(
 )]
 pub async fn get_expired_subscriptions(State(state): State<AppState>) -> Response {
     let today = crate::cron::today();
-    let db = state.db.lock().unwrap();
-    match db::expired(&db, &today.format("%Y-%m-%d").to_string()) {
-        Ok(rows) => {
-            let out: Vec<_> = rows.iter().map(sub_to_out).collect();
-            Json(out).into_response()
-        }
-        Err(e) => error::internal_error_with_log("查询过期订阅失败", e),
-    }
+    state
+        .respond(move |db| {
+            let rows = db::expired(db, &today.to_string())?;
+            Ok(Json(rows.iter().map(sub_to_out).collect::<Vec<_>>()).into_response())
+        })
+        .await
 }

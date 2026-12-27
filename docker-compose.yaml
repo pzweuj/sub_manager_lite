@@ -1,14 +1,24 @@
-version: '3.8'
-
 services:
   sub-manager:
-    image: ghcr.io/pzweuj/sub_manager_lite:latest
+    build: .
+    image: ghcr.io/pzweuj/sub_manager_lite:${SUB_MANAGER_VERSION:-v0.6.0}
     container_name: sub-manager-lite
+    user: "${SUB_UID:-10001}:${SUB_GID:-10001}"
     ports:
-      - "8000:8000"
+      - "${SUB_LISTEN_IP:-127.0.0.1}:8000:8000"
     environment:
-      - API_TOKEN=your-secret-token-here
-      - BASE_CURRENCY=CNY
+      API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
+      BASE_CURRENCY: "${BASE_CURRENCY:-CNY}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+      SELF_CHECK_INTERVAL_MINUTES: "${SELF_CHECK_INTERVAL_MINUTES:-60}"
+      TZ: "${TZ:-UTC}"
     volumes:
       - ./data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     restart: unless-stopped

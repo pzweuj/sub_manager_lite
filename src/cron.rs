@@ -1,45 +1,86 @@
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, Months, NaiveDate};
 use rusqlite::{params, Connection};
 
-use crate::models::BillingCycle;
-
-const MAX_CATCHUP_ITERATIONS: usize = 10000;
+use crate::models::{parse_ending_date, BillingCycle};
 
 pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-pub fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
-    let total = d.year() * 12 + d.month0() as i32 + months;
-    let year = total.div_euclid(12);
-    let month0 = total.rem_euclid(12) as u32;
-    let month = month0 + 1;
-    let first_of_next = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+fn shift_months(date: NaiveDate, months: i32) -> Option<NaiveDate> {
+    let delta = Months::new(months.unsigned_abs());
+    if months < 0 {
+        date.checked_sub_months(delta)
     } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)
+        date.checked_add_months(delta)
     }
-    .expect("valid date");
-    let last_day = (first_of_next - Duration::days(1)).day();
-    let day = d.day().min(last_day);
-    NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+}
+
+// 保留原有 Rust 接口，超出日期范围时不推进。自检和写入校验使用可失败的计算。
+pub fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
+    shift_months(d, months).unwrap_or(d)
 }
 
 pub fn add_years(d: NaiveDate, years: i32) -> NaiveDate {
-    add_months(d, years * 12)
+    years
+        .checked_mul(12)
+        .and_then(|m| shift_months(d, m))
+        .unwrap_or(d)
 }
 
 pub fn add_weeks(d: NaiveDate, weeks: i64) -> NaiveDate {
-    d + Duration::weeks(weeks)
+    Duration::try_weeks(weeks)
+        .and_then(|delta| d.checked_add_signed(delta))
+        .unwrap_or(d)
+}
+
+pub(crate) fn try_next_due(
+    ending: NaiveDate,
+    cycle: BillingCycle,
+    interval: i64,
+) -> Option<NaiveDate> {
+    if interval < 1 {
+        return None;
+    }
+    let next = match cycle {
+        BillingCycle::Monthly => shift_months(ending, i32::try_from(interval).ok()?)?,
+        BillingCycle::Yearly => {
+            shift_months(ending, i32::try_from(interval.checked_mul(12)?).ok()?)?
+        }
+        BillingCycle::Daily => ending.checked_add_signed(Duration::try_days(interval)?)?,
+        BillingCycle::Weekly => ending.checked_add_signed(Duration::try_weeks(interval)?)?,
+    };
+    (next > ending && next.year() <= 9999).then_some(next)
 }
 
 pub fn compute_next_due(ending: NaiveDate, cycle: BillingCycle, interval: i64) -> NaiveDate {
-    let interval = if interval < 1 { 1 } else { interval };
-    match cycle {
-        BillingCycle::Monthly => add_months(ending, interval as i32),
-        BillingCycle::Yearly => add_years(ending, interval as i32),
-        BillingCycle::Weekly => add_weeks(ending, interval),
+    try_next_due(ending, cycle, interval.max(1)).unwrap_or(ending)
+}
+
+fn catch_up(
+    ending: NaiveDate,
+    cycle: BillingCycle,
+    interval: i64,
+    today: NaiveDate,
+) -> Option<NaiveDate> {
+    // 周期为固定天数时可直接跳到未来。逐月/年推进以保留月底和闰日的截断规则。
+    if interval < 1 {
+        return None;
     }
+    if matches!(cycle, BillingCycle::Weekly | BillingCycle::Daily) {
+        let elapsed = if cycle == BillingCycle::Daily {
+            (today - ending).num_days()
+        } else {
+            (today - ending).num_weeks()
+        };
+        let periods = elapsed.checked_div(interval)?.checked_add(1)?;
+        return try_next_due(ending, cycle, periods.checked_mul(interval)?);
+    }
+    let mut date = ending;
+    while date <= today {
+        date = try_next_due(date, cycle, interval)?;
+    }
+    Some(date)
 }
 
 /// 处理到期订阅：
@@ -54,77 +95,80 @@ pub fn process_due_subscriptions(conn: &mut Connection) -> rusqlite::Result<(usi
     let mut cancelled = 0;
     let mut renewed = 0;
 
-    // 自动取消
-    let to_cancel: Vec<i64> = {
+    let changes = {
         let mut stmt = tx.prepare(
-            "SELECT id FROM subscription WHERE status = 'ACTIVE' AND auto_renew = 0 AND ending_date < ?1",
+            "SELECT id, ending_date, billing_cycle, billing_interval, auto_renew FROM subscription
+             WHERE status = 'ACTIVE' AND (ending_date < ?1 OR (ending_date = ?1 AND auto_renew = 1))",
         )?;
-        let ids = stmt.query_map(params![today_str], |r| r.get::<_, i64>(0))?;
-        ids.collect::<Result<Vec<_>, _>>()?
+        let mut rows = stmt.query(params![today_str])?;
+        let mut changes = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let Some(ending) = row.get_ref(1)?.as_str().ok().and_then(parse_ending_date) else {
+                tracing::warn!(id, "跳过到期日无效的订阅");
+                continue;
+            };
+            match row.get_ref(4)?.as_i64() {
+                Ok(0) if ending < today => changes.push((id, None)),
+                Ok(1) if ending <= today => {
+                    let cycle = row
+                        .get_ref(2)?
+                        .as_str()
+                        .ok()
+                        .and_then(BillingCycle::from_db);
+                    let interval = row.get_ref(3)?.as_i64().ok();
+                    let next = cycle.zip(interval).and_then(|(cycle, interval)| {
+                        catch_up(ending, cycle, interval, today)
+                            .map(|date| (ending, date, cycle, interval))
+                    });
+                    if let Some(schedule) = next {
+                        changes.push((id, Some(schedule)));
+                    } else {
+                        tracing::warn!(id, "跳过计费周期无效或续期日期越界的订阅");
+                    }
+                }
+                Ok(0 | 1) => {}
+                _ => tracing::warn!(id, "跳过自动续期标记无效的订阅"),
+            }
+        }
+        changes
     };
 
-    for id in &to_cancel {
-        tx.execute(
-            "UPDATE subscription SET status = 'CANCELED' WHERE id = ?1",
-            params![id],
-        )?;
-        cancelled += 1;
+    let mut record = tx.prepare_cached(
+        "INSERT INTO payment(subscription_id,name,category,currency,amount_micros,paid_on,confirmed)
+         SELECT id,name,category,currency,COALESCE(price_micros,CAST(round(price * 1000000) AS INTEGER)),?2,0
+         FROM subscription WHERE id=?1 AND (price_micros IS NOT NULL
+          OR (price BETWEEN 0.000001 AND 1000000000 AND round(price,6) = price))
+         ON CONFLICT(subscription_id,paid_on) DO NOTHING"
+    )?;
+    for (id, next) in changes {
+        if let Some((mut due, date, cycle, interval)) = next {
+            // 只生成最近一年的待确认账单，不按当前价格无限追溯历史。
+            let earliest = today - Duration::days(364);
+            if due < earliest {
+                let Some(start) = catch_up(due, cycle, interval, earliest - Duration::days(1))
+                else {
+                    continue;
+                };
+                due = start;
+            }
+            while due < date {
+                record.execute(params![id, due.to_string()])?;
+                due = try_next_due(due, cycle, interval).ok_or(rusqlite::Error::InvalidQuery)?;
+            }
+            renewed += tx.execute(
+                "UPDATE subscription SET ending_date = ?1 WHERE id = ?2",
+                params![date.to_string(), id],
+            )?;
+        } else {
+            cancelled += tx.execute(
+                "UPDATE subscription SET status = 'CANCELED' WHERE id = ?1",
+                params![id],
+            )?;
+        }
     }
 
-    // 自动续期
-    let to_renew: Vec<(i64, String, String, i64)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, ending_date, billing_cycle, billing_interval FROM subscription
-             WHERE status = 'ACTIVE' AND auto_renew = 1 AND ending_date <= ?1",
-        )?;
-        let rows = stmt.query_map(params![today_str], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    for (id, ending_raw, cycle_raw, interval) in to_renew {
-        // A malformed persisted row is a processing failure. Return the error
-        // while the transaction is still open so all earlier cancellations or
-        // renewals are rolled back together.
-        let cycle = BillingCycle::from_db(&cycle_raw).ok_or_else(|| {
-            rusqlite::Error::InvalidColumnType(
-                2,
-                "invalid billing_cycle".to_string(),
-                rusqlite::types::Type::Text,
-            )
-        })?;
-        let mut new_date = NaiveDate::parse_from_str(&ending_raw, "%Y-%m-%d").map_err(|_| {
-            rusqlite::Error::InvalidColumnType(
-                1,
-                "invalid ending_date".to_string(),
-                rusqlite::types::Type::Text,
-            )
-        })?;
-
-        let mut steps = 0;
-        while new_date <= today && steps < MAX_CATCHUP_ITERATIONS {
-            new_date = compute_next_due(new_date, cycle, interval);
-            steps += 1;
-        }
-        if new_date <= today {
-            // 达到迭代上限仍未追赶至未来，跳过以防异常数据死循环
-            continue;
-        }
-
-        let new_str = new_date.format("%Y-%m-%d").to_string();
-        tx.execute(
-            "UPDATE subscription SET ending_date = ?1 WHERE id = ?2",
-            params![new_str, id],
-        )?;
-        renewed += 1;
-    }
-
+    drop(record);
     tx.commit()?;
     Ok((cancelled, renewed))
 }

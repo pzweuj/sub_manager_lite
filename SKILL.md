@@ -62,11 +62,18 @@ X-API-Token: <Token>
 | PUT | `/subscriptions/{id}/restore` | 恢复已取消订阅 |
 | DELETE | `/subscriptions/{id}` | 删除订阅记录 |
 | GET | `/subscriptions/` | 查询列表（支持 name、status 过滤） |
-| GET | `/subscriptions/stats` | 费用统计（支持 period 参数，自动排除过期订阅） |
+| GET | `/subscriptions/stats` | 月均或年化预计费用（排除过期订阅） |
 | GET | `/subscriptions/upcoming` | 账单预警（支持 days 参数） |
-| GET | `/subscriptions/expired` | 过期订阅列表（将被自动取消） |
+| GET | `/subscriptions/expired` | 已过期的活跃订阅 |
 
 ## 接口参数
+
+### 扣费历史与备份
+
+- 查询实际支出用 `GET /payments/stats?period=monthly` 或 `period=yearly`，自定义日期改用一对 `from` 和 `to`，包含首尾两天。说明仅汇总已确认记录，外币使用当前参考汇率。没有记录时说明尚无已确认扣费。计算预计成本用 `/subscriptions/stats`。
+- 记账前先查 `GET /payments?subscription_id=1&confirmed=false`。自动续期仅生成待确认记录，最多追溯 365 天。有实际扣款依据后用 `PUT /payments/{id}` 提交 `{"confirmed":true}`，可同时修正 amount、currency、paid_on。
+- 无记录时可用 `POST /subscriptions/{id}/payments` 补记 amount、currency 和 paid_on。同一订阅每天最多一条，记账不会更新到期日。误记可用 `DELETE /payments/{id}` 删除。删除订阅仍保留扣费记录。
+- 订阅和扣费列表可传 limit（1–500）、offset。用 `GET /subscriptions/export` 导出私密 JSON。将原 JSON 提交到 `POST /subscriptions/import` 恢复（最多 32 MiB）。ID 冲突时整批回滚。
 
 ### GET /subscriptions/stats
 - `period`: `monthly`（月度）或 `yearly`（年度），默认 monthly
@@ -80,8 +87,8 @@ X-API-Token: <Token>
 ### GET /subscriptions/expired
 - 无参数
 - 返回状态为 Active 但到期日已早于今天的订阅
-- 这些订阅未设置自动续期，将在下一次自检时被自动取消
-- 按到期日降序排列（最久过期的排在前面）
+- 下一次自检会取消未开启自动续期的记录，并推进开启自动续期的记录
+- 按到期日降序排列（最近过期的排在前面）
 
 ## 请求示例
 
@@ -144,13 +151,14 @@ PUT /subscriptions/1
 }
 ```
 
-**注意**：`rates_available=false` 时表示无法获取汇率，此时 `total_cost` 仅统计基准货币订阅，用户需参考 `breakdown_by_currency`。
+**注意**：`rates_available=false` 时表示无法获取汇率，此时 `total_cost` 仅统计可折算的订阅，用户需参考 `breakdown_by_currency`。
 ```
 
 ## 计费周期
 
 | billing_cycle | billing_interval | 月度计算 | 年度计算 |
 |----------------|------------------|----------|----------|
+| Daily | 1 | 价格 × 365 ÷ 12 | 价格 × 365 |
 | Monthly | 1 | 价格 | 价格 × 12 |
 | Monthly | 3 | 价格 ÷ 3 | 价格 × 12 ÷ 3 |
 | Yearly | 1 | 价格 ÷ 12 | 价格 |
@@ -166,7 +174,7 @@ PUT /subscriptions/1
 | name | string | ✓ | 订阅名称 |
 | price | float | ✓ | 价格（正数） |
 | currency | string | 默认 CNY | 货币代码 |
-| billing_cycle | enum | 默认 Monthly | Monthly/Yearly/Weekly |
+| billing_cycle | enum | 默认 Monthly | Daily/Weekly/Monthly/Yearly |
 | billing_interval | int | 默认 1 | 计费间隔数量，如 3 表示每3个月 |
 | ending_date | date | ✓ | 到期日 YYYY-MM-DD |
 | category | string | 默认 其他 | 分类标签 |
@@ -181,6 +189,7 @@ PUT /subscriptions/1
 
 当 `auto_renew=true` 时，订阅到期后自动延长，且从**到期日**起连续累加计费周期，直到新到期日落在未来：
 
+- Daily + interval N → 每次加 N 天
 - Monthly + interval N → 每次加 N 个月
 - Yearly + interval N → 每次加 N 年
 - Weekly + interval N → 每次加 N 周
@@ -191,7 +200,7 @@ PUT /subscriptions/1
 
 当 `auto_renew=false` 时，活跃订阅一旦过期（到期日早于今天），系统会自动将其状态改为 `Canceled`。
 
-使用 `relativedelta` 精确计算日期，正确处理闰年和不同月份天数。
+
 
 ## 从 Wallos 迁移
 
@@ -238,14 +247,10 @@ Wallos 使用 `cycle` + `frequency` 组合表示周期：
 | "Yearly" | 1 | Yearly | 1 |
 | "Yearly" | 4 | Yearly | 4 |
 | "Weekly" | 1 | Weekly | 1 |
-| "Daily" | 30 | Monthly | 30（按天数） |
-| 数字(天数) | 1 | Monthly/Yearly | 1 |
+| "Daily" | 30 | Daily | 30 |
+| 数字天数 N | 1 | Daily | N |
 
-**简化规则**：
-- 若 cycle 为字符串（Monthly/Yearly/Weekly），frequency 直接作为 billing_interval
-- 若 cycle 为数字天数：
-  - 1-30 → Monthly, billing_interval=1
-  - ≥365 → Yearly, billing_interval=1
+Daily、Weekly、Monthly、Yearly 直接保留原间隔。固定天数使用 Daily 和准确的天数。
 
 ### 迁移请求示例
 
@@ -317,8 +322,8 @@ POST /subscriptions/
 | "续费了，更新到期日" | PUT /subscriptions/{id} 更新 ending_date |
 | "改为3个月扣费，价格200元" | PUT /subscriptions/{id} 同时更新 billing_interval=3, price=200 |
 | "改为按年扣费" | PUT /subscriptions/{id} 更新 billing_cycle=Yearly, billing_interval=1 |
-| "本月花了多少" | GET /subscriptions/stats |
-| "今年花了多少" | GET /subscriptions/stats?period=yearly |
+| "本月花了多少" | GET /payments/stats |
+| "今年花了多少" | GET /payments/stats?period=yearly |
 | "下月有什么扣费" | GET /subscriptions/upcoming?days=30 |
 | "有哪些过期订阅" | GET /subscriptions/expired |
 | "取消订阅" | PUT /subscriptions/{id}/cancel |
@@ -329,7 +334,7 @@ POST /subscriptions/
 
 ## 过期订阅处理
 
-`GET /subscriptions/expired` 返回的是「已过期但仍为 Active」的订阅。这些订阅未设置自动续期，将在下一次自检时被自动取消。若用户仍想保留，需在下一次自检前处理：
+`GET /subscriptions/expired` 返回的是「已过期但仍为 Active」的订阅。下一次自检会取消未开启自动续期的记录，并推进开启自动续期的记录。若用户仍想保留，需在下一次自检前处理：
 
 | 用户意图 | Agent 操作 |
 |----------|------------|

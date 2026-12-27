@@ -1,7 +1,10 @@
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Row as SqlRow};
 
-use crate::models::{BillingCycle, SubscriptionCreate, SubscriptionStatus, SubscriptionUpdate};
+use crate::models::{
+    micros, parse_ending_date, units, BillingCycle, SubscriptionCreate, SubscriptionStatus,
+    SubscriptionUpdate,
+};
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subscription (
@@ -19,7 +22,7 @@ CREATE TABLE IF NOT EXISTS subscription (
 "#;
 
 const SELECT_COLS: &str =
-    "id, name, price, currency, billing_cycle, billing_interval, ending_date, category, status, auto_renew";
+    "id, name, price, currency, billing_cycle, billing_interval, ending_date, category, status, auto_renew, price_micros";
 
 #[derive(Debug, Clone)]
 pub struct SubRow {
@@ -41,7 +44,10 @@ fn map_row(row: &SqlRow) -> rusqlite::Result<SubRow> {
     Ok(SubRow {
         id: row.get(0)?,
         name: row.get(1)?,
-        price: row.get(2)?,
+        price: match row.get::<_, Option<i64>>(10)? {
+            Some(n) => units(n),
+            None => row.get(2)?,
+        },
         currency: row.get(3)?,
         billing_cycle: BillingCycle::from_db(&cycle_raw).ok_or_else(|| {
             rusqlite::Error::InvalidColumnType(
@@ -79,6 +85,8 @@ pub fn db_path_from_url(url: &str) -> String {
 
 pub fn open(url: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(db_path_from_url(url))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
     conn.execute_batch(SCHEMA)?;
     migrate(&conn)?;
     Ok(conn)
@@ -102,14 +110,75 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    let has_micros: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subscription') WHERE name = 'price_micros')",
+        [], |row| row.get(0))?;
+    if !has_micros {
+        tx.execute_batch(
+            "ALTER TABLE subscription ADD COLUMN price_micros INTEGER;
+            UPDATE subscription SET price_micros = CAST(round(price * 1000000) AS INTEGER)
+            WHERE price BETWEEN 0.000001 AND 1000000000 AND round(price,6) = price;",
+        )?;
+    }
+    tx.execute_batch("
+        CREATE INDEX IF NOT EXISTS idx_subscription_status_date ON subscription(status, ending_date);
+        CREATE INDEX IF NOT EXISTS idx_subscription_date ON subscription(ending_date);
+        CREATE TABLE IF NOT EXISTS payment (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subscription_id INTEGER REFERENCES subscription(id) ON DELETE SET NULL,
+            name TEXT NOT NULL, category TEXT NOT NULL, currency TEXT NOT NULL,
+            amount_micros INTEGER NOT NULL CHECK(amount_micros > 0),
+            paid_on TEXT NOT NULL, confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1)),
+            UNIQUE(subscription_id, paid_on)
+        );
+        CREATE INDEX IF NOT EXISTS idx_payment_date ON payment(paid_on);
+        CREATE INDEX IF NOT EXISTS idx_payment_confirmed ON payment(confirmed,paid_on);
+    ")?;
+    // 修复旧版原样保存的非标准日期。先完成读取，再更新同一张表。
+    let corrections = {
+        let mut stmt = tx.prepare(
+            "SELECT id, ending_date FROM subscription
+             WHERE ending_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut corrections = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let raw = row.get_ref(1)?;
+            if let Some(date) = raw.as_str().ok().and_then(parse_ending_date) {
+                corrections.push((id, date.to_string()));
+            } else {
+                tracing::warn!(id, "无法规范化历史到期日，保留原值");
+            }
+        }
+        corrections
+    };
+    for (id, date) in corrections {
+        tx.execute(
+            "UPDATE subscription SET ending_date = ?1 WHERE id = ?2",
+            params![date, id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE subscription SET auto_renew = 0 WHERE status = 'CANCELED' AND auto_renew <> 0",
+        [],
+    )?;
     tx.commit()
 }
 
 pub fn insert(conn: &Connection, c: &SubscriptionCreate) -> rusqlite::Result<i64> {
+    insert_with_id(conn, c, None)
+}
+
+pub(crate) fn insert_with_id(
+    conn: &Connection,
+    c: &SubscriptionCreate,
+    id: Option<i64>,
+) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO subscription
-         (name, price, currency, billing_cycle, billing_interval, ending_date, category, status, auto_renew)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (name, price, currency, billing_cycle, billing_interval, ending_date, category, status, auto_renew, price_micros, id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             c.name,
             c.price,
@@ -119,7 +188,8 @@ pub fn insert(conn: &Connection, c: &SubscriptionCreate) -> rusqlite::Result<i64
             c.ending_date,
             c.category,
             c.status.db_value(),
-            c.auto_renew as i64,
+            c.status == SubscriptionStatus::Active && c.auto_renew,
+            micros(c.price), id,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -141,6 +211,8 @@ pub fn update(conn: &Connection, id: i64, u: &SubscriptionUpdate) -> rusqlite::R
     if let Some(v) = u.price {
         sets.push("price = ?".into());
         vals.push(Value::Real(v));
+        sets.push("price_micros = ?".into());
+        vals.push(Value::from(micros(v)));
     }
     if let Some(v) = &u.currency {
         sets.push("currency = ?".into());
@@ -166,9 +238,13 @@ pub fn update(conn: &Connection, id: i64, u: &SubscriptionUpdate) -> rusqlite::R
         sets.push("status = ?".into());
         vals.push(Value::Text(v.db_value().to_string()));
     }
-    if let Some(v) = u.auto_renew {
-        sets.push("auto_renew = ?".into());
-        vals.push(Value::Integer(v as i64));
+    match (u.status, u.auto_renew) {
+        (Some(SubscriptionStatus::Canceled), _) | (_, Some(false)) => {
+            sets.push("auto_renew = 0".into());
+        }
+        (Some(SubscriptionStatus::Active), Some(true)) => sets.push("auto_renew = 1".into()),
+        (None, Some(true)) => sets.push("auto_renew = (status = 'ACTIVE')".into()),
+        (_, None) => {}
     }
 
     if sets.is_empty() {
@@ -192,7 +268,7 @@ pub fn set_status(
     status: SubscriptionStatus,
     clear_auto_renew: bool,
 ) -> rusqlite::Result<bool> {
-    let changed = if clear_auto_renew {
+    let changed = if clear_auto_renew || status == SubscriptionStatus::Canceled {
         conn.execute(
             "UPDATE subscription SET status = ?1, auto_renew = 0 WHERE id = ?2",
             params![status.db_value(), id],
@@ -211,6 +287,16 @@ pub fn list(
     name: Option<&str>,
     status: Option<SubscriptionStatus>,
 ) -> rusqlite::Result<Vec<SubRow>> {
+    list_page(conn, name, status, -1, 0)
+}
+
+pub fn list_page(
+    conn: &Connection,
+    name: Option<&str>,
+    status: Option<SubscriptionStatus>,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<Vec<SubRow>> {
     let mut sql = format!("SELECT {SELECT_COLS} FROM subscription");
     let mut clauses: Vec<String> = Vec::new();
     let mut vals: Vec<Value> = Vec::new();
@@ -227,7 +313,8 @@ pub fn list(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(" ORDER BY ending_date ASC");
+    sql.push_str(" ORDER BY ending_date ASC, id ASC LIMIT ? OFFSET ?");
+    vals.extend([Value::Integer(limit), Value::Integer(offset)]);
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_row)?;
@@ -254,7 +341,7 @@ pub fn expired(conn: &Connection, today: &str) -> rusqlite::Result<Vec<SubRow>> 
 
 pub fn active_unexpired(conn: &Connection, today: &str) -> rusqlite::Result<Vec<SubRow>> {
     let sql = format!(
-        "SELECT {SELECT_COLS} FROM subscription WHERE status = 'ACTIVE' AND ending_date >= ?1 ORDER BY ending_date ASC"
+        "SELECT {SELECT_COLS} FROM subscription WHERE status = 'ACTIVE' AND ending_date >= ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![today], map_row)?;
