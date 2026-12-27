@@ -21,6 +21,21 @@ Stop the old service and back up the entire data directory, including SQLite sid
 
 Compose defaults to `TZ=UTC`, `SUB_LISTEN_IP=127.0.0.1` and `SELF_CHECK_INTERVAL_MINUTES=60` (1–525600). Set `TRUSTED_PROXIES` to comma-separated IPs or CIDRs only for proxies that manage `X-Forwarded-For` correctly. Forwarded addresses are ignored by default.
 
+### Fixing a read-only database after upgrading
+
+Older containers may have created SQLite files as root. The new user needs write access to both the database and its directory for WAL, SHM and journal files. Keep the container root filesystem read-only.
+
+On the Docker host, run these commands in a private writable directory with no other writers using the database.
+
+```bash
+sh scripts/repair-data-permissions.sh sub-manager-lite
+docker logs --since 1m --tail 30 sub-manager-lite
+```
+
+The script uses the existing local image and requires the default database path and a numeric non-root UID:GID. If access already works, it changes nothing. Otherwise it stops the running container, archives the database and sidecars as `sub-manager-backup.*` in the current directory, fixes ownership and permissions on those files and the directory itself, then verifies access before restarting. If it fails after stopping, check the error before restarting. If the container was already stopped, start it manually with `docker start sub-manager-lite`.
+
+For a read-only data mount, make the mount writable and recreate the container. Check host permissions separately for custom paths, network storage and ACLs.
+
 ## v0.6.0 API
 
 Send `X-API-Token` on all requests below. Lists support `limit` (1–500) and nonnegative `offset`. Omitting pagination returns the full list.

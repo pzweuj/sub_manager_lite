@@ -63,6 +63,15 @@ async fn main() {
     // ── 数据库 ──
     let conn = db::open(&db_url).unwrap_or_else(|e| {
         eprintln!("无法打开或迁移数据库: {e}");
+        if matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+        ) {
+            eprintln!("请检查数据库文件和父目录的读写权限，SQLite 需要在同一目录创建 WAL 和 SHM 文件。");
+            if db_url == "sqlite:////data/sub_manager.db" {
+                eprintln!("Docker 部署请检查 /data 是否可写，容器用户默认 UID/GID 为 10001:10001。旧版升级参见 README 的权限修复步骤。");
+            }
+        }
         std::process::exit(1);
     });
     let db = Arc::new(Mutex::new(conn));

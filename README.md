@@ -23,6 +23,21 @@ docker compose up -d --build
 
 可设置 `TZ=Asia/Shanghai`，Compose 默认 UTC。自检间隔 `SELF_CHECK_INTERVAL_MINUTES` 默认为 60，范围为 1–525600。反向代理部署时将 `TRUSTED_PROXIES` 设为直连代理的 IP 或 CIDR，多个地址用逗号分隔。仅当代理会正确维护 `X-Forwarded-For` 时启用，默认忽略该头。监听地址由 `SUB_LISTEN_IP` 控制。
 
+### 升级后提示 attempt to write a readonly database
+
+旧容器可能以 root 创建了数据库。新容器需要能读写 `/data/sub_manager.db` 及其所在目录，才能创建 SQLite 的 WAL、SHM 和日志文件。Compose 的只读根文件系统可以保留。
+
+在 Docker 主机上，从可写且私密的目录运行以下命令。确保没有其他进程写入这个数据库。
+
+```bash
+sh scripts/repair-data-permissions.sh sub-manager-lite
+docker logs --since 1m --tail 30 sub-manager-lite
+```
+
+脚本适用于已存在的默认数据库和数字形式的非 root UID:GID，使用现有容器的本地镜像，无需拉取新版本。已可写时不会修改权限。否则先停止运行中的容器，将数据库和辅助文件打包到当前目录的 `sub-manager-backup.*`，再修复目录本身及这些文件的属主和权限。检查通过后恢复原先运行的容器。失败时保持停机并检查提示。原本已停止的容器可用 `docker start sub-manager-lite` 启动。
+
+若 `/data` 实际以只读方式挂载，请先将挂载改为读写并重建容器。使用自定义数据库路径、NAS 或 ACL 时，请在宿主机检查相应路径的访问控制。
+
 ## v0.6.0 接口
 
 以下接口均需 `X-API-Token`。完整字段见 [Swagger](http://127.0.0.1:8000/docs/)。

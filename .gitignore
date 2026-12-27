@@ -20,3 +20,4 @@ Thumbs.db
 *.sqlite3
 *.sqlite3-*
 sub-manager*.json
+sub-manager-backup.*
